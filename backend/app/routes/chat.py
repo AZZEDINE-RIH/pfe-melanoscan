@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import google.generativeai as genai
 from fastapi import APIRouter, Depends, HTTPException
 from google.api_core import exceptions as google_exceptions
 from sqlalchemy.orm import Session
 
+from app.chatbot import build_explanation_prompt, get_class_knowledge
 from app.database import get_db
 from app.dependencies import get_optional_user
 from app.models import Analysis, User
@@ -73,6 +74,61 @@ def _build_general_system_instruction() -> str:
         "Always remind users that your output is AI-assisted support and does not replace "
         "a qualified dermatologist. Respond in French unless the user writes in another language."
     )
+
+
+def _build_explanation_system_instruction(analysis: Analysis) -> str:
+    """
+    Construit une instruction système spécialisée pour le mode explication clinique.
+    
+    Cette fonction génère un prompt qui guide Gemini à produire une explication
+    patiente-friendly et structurée en 4 sections pour une analyse donnée.
+    
+    Args:
+        analysis: Objet Analysis (ORM) avec données diagnostiques
+    
+    Returns:
+        Instruction système personnalisée pour Gemini
+    """
+    predicted = analysis.predicted_class.strip().lower()
+    fullname = CLASS_FULLNAMES.get(predicted, predicted)
+    confidence_pct = _confidence_percent(analysis)
+    knowledge = get_class_knowledge(predicted)
+    
+    # Ajouter des avertissements spéciaux pour les cas à risque
+    special_warnings = ""
+    if confidence_pct < 60.0:
+        special_warnings += (
+            "\n[ATTENTION CONFIANCE BASSE]: La confiance est < 60%. "
+            "Insistez fortement sur le besoin d'une biopsie et consultation dermatologique "
+            "pour confirmation avant tout traitement."
+        )
+    if predicted in ["mel", "bcc", "akiec"]:
+        special_warnings += (
+            "\n[CLASSE MALIGNE/PRECANCEREUSE]: Cette lésion a un potentiel malin. "
+            "Soyez informatif et sérieux, mais évitez de dramatiser inutilement. "
+            "Mentionnez clairement que seul un dermatologue peut confirmer."
+        )
+    
+    system_instruction = (
+        "You are MelanoScanAI, an expert clinical dermatologist assistant. "
+        "Your task is to generate a PATIENT-FRIENDLY clinical explanation of their skin lesion analysis. "
+        "Your explanation MUST be structured in exactly 4 sections:\n\n"
+        "SECTION 1: 'Ce qu'est cette lésion' — Accessible definition without excessive jargon.\n"
+        "SECTION 2: 'Niveau de risque' — Risk category (Bénin/À surveiller/Urgent) with justification.\n"
+        "SECTION 3: 'Analyse personnalisée' — Personalized context based on age, sex, lesion location.\n"
+        "SECTION 4: 'Prochaines étapes' — Concrete next steps and consultation timeline.\n\n"
+        f"[CLINICAL DATA]: Predicted: {predicted} ({fullname}) | Confidence: {confidence_pct}% | "
+        f"Age: {analysis.patient_age} | Sex: {analysis.patient_sex} | Location: {analysis.lesion_localization}\n"
+        f"[KNOWLEDGE]: Risk Level: {knowledge['danger_level']} | "
+        f"Urgency: {knowledge['urgency']}\n"
+        "[INSTRUCTIONS]: Always mention this is AI-assisted and requires dermatologist confirmation. "
+        "Use simple French. Never contradict the model prediction. "
+        "For benign lesions: be reassuring. For malign/precancerous: be informative but serious. "
+        "Do NOT dramatize. Provide concrete next steps and timeline."
+        f"{special_warnings}"
+    )
+    
+    return system_instruction
 
 
 def _to_gemini_history(history: list[dict[str, str]]) -> list[dict]:
@@ -179,11 +235,26 @@ def clinical_chat(
     - With analysis_id: loads the analysis from MySQL (must belong to the logged-in user)
       and injects clinical context into the Gemini system instruction.
     - Without analysis_id: general dermatology assistant (no patient-specific context).
+    
+    **Mode parameter:**
+    - mode="chat" (default): normal conversational chat with clinical context
+    - mode="explanation": auto-generates structured 4-section patient-friendly explanation
+    
+    When mode="explanation", the message parameter is ignored and auto-generated internally.
     """
-    message = request.resolved_message()
-    if not message:
-        raise HTTPException(status_code=422, detail="message ou question requis.")
-
+    # Déterminer le mode (par défaut: "chat")
+    mode: Literal["chat", "explanation"] = request.mode or "chat"
+    
+    # Pour le mode explication, on doit avoir une analyse
+    if mode == "explanation" and request.analysis_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail="analysis_id est requis pour le mode explication.",
+        )
+    
+    # Si on est en mode explanation, on ignore le message de l'utilisateur
+    # et on génère automatiquement le prompt d'explication
+    message: Optional[str] = None
     analysis: Optional[Analysis] = None
 
     if request.analysis_id is not None:
@@ -207,10 +278,27 @@ def clinical_chat(
                     "message": f"Analyse #{request.analysis_id} introuvable ou accès refusé."
                 },
             )
+        
+        # Si mode="explanation", générer le message d'explication automatiquement
+        if mode == "explanation":
+            message = build_explanation_prompt(analysis)
+        else:
+            # Sinon utiliser le message fourni par l'utilisateur
+            message = request.resolved_message()
+            if not message:
+                raise HTTPException(status_code=422, detail="message ou question requis.")
+    else:
+        # Sans analysis_id, on ne peut pas être en mode explanation
+        message = request.resolved_message()
+        if not message:
+            raise HTTPException(status_code=422, detail="message ou question requis.")
 
     history = [{"role": h.role, "content": h.content} for h in (request.history or [])]
 
-    if analysis is not None:
+    # Choisir l'instruction système basée sur le mode et la présence d'analyse
+    if mode == "explanation" and analysis is not None:
+        system_instruction = _build_explanation_system_instruction(analysis)
+    elif analysis is not None:
         system_instruction = _build_clinical_system_instruction(analysis)
     else:
         system_instruction = _build_general_system_instruction()

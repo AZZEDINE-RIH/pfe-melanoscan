@@ -39,6 +39,7 @@ class ChatRequest(BaseModel):
     analysis_id: Optional[int] = None
     detected_class: Optional[str] = None
     history: Optional[list[ChatHistoryMessage]] = None
+    mode: Optional[Literal["chat", "explanation"]] = "chat"  # "chat" = conversation normale, "explanation" = explication clinique auto-générée
 
     def resolved_message(self) -> str:
         return (self.message or self.question or "").strip()
